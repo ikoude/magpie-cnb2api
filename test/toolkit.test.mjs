@@ -92,6 +92,32 @@ test('仓库写法的各种形态都归一成 org/repo', () => {
   }
 });
 
+test('带句点的组织名不会被当成域名剥掉', () => {
+  // `acme.com` 本身就是合法组织名；剥了就等于换了一个仓库
+  assert.equal(normalizeRepo('acme.com/gateway'), 'acme.com/gateway');
+  assert.equal(orgOf('acme.com/gateway'), 'acme.com');
+  // 只有带协议或剥完还剩两段以上时才当成「主机/组织/仓库」
+  assert.equal(normalizeRepo('https://cnb.cool/acme/gw'), 'acme/gw');
+  assert.equal(normalizeRepo('cnb.cool/acme/gw'), 'acme/gw');
+});
+
+test('orgOf 不把裸仓库名当成组织', () => {
+  assert.equal(orgOf('my-gateway'), '');
+  assert.equal(orgOf('acme/'), 'acme');
+});
+
+test('只有组织没有仓库的写法保留组织名', () => {
+  assert.equal(normalizeRepo('acme/'), 'acme');
+});
+
+test('{total:null} 视为额度未知，不当作 0', () => {
+  // Number(null) === 0 会被算成「总额 0 → 可用 0 → 额度用尽」并拦住启动
+  const charge = settleCharge({ credit_in_milli: { total: null } }, { credit_in_milli: 5 });
+  assert.equal(charge, null);
+  const zero = settleCharge({ credit_in_milli: { total: 0 } }, { credit_in_milli: 0 });
+  assert.equal(zero.credit.remain, 0);
+});
+
 test('只给仓库名时保留名字，交给调用方补组织', () => {
   assert.equal(normalizeRepo('my-gateway'), 'my-gateway');
   assert.equal(orgOf('my-gateway'), '');

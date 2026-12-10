@@ -276,6 +276,46 @@ test('添加多个账号不会被替换：身份存活于 magpie 的 save() 之�
   assert.equal(wouldMerge(apiB, apiA), true, '这正是「被替换」的根因');
 });
 
+test('令牌有效但缺 account-profile:r 时不误报「令牌无效」', async (t) => {
+  const world = makeWorld();
+  const cnb = await startCnb(world);
+  t.after(() => cnb.close());
+  process.env.CNB_API = cnb.base;
+
+  // 让 /user 返回 403（令牌有效、只是缺权限）
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input?.url;
+    if (typeof url === 'string' && url === `${cnb.base}/user`) {
+      return Promise.resolve(new Response(
+        JSON.stringify({ message: 'Missing required scopes: account-profile:r' }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      ));
+    }
+    return realFetch(input, init);
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  const plugin = await Cnb2ApiPlugin({ client: host(), options: {} });
+  const res = await plugin.auth.methods[0].authorize({
+    token: TOKEN, org: 'acme', repo: 'acme/my-gateway', proxyKey: PROXY_KEY,
+  });
+  assert.equal(res.type, 'failed');
+  assert.match(res.error, /缺少读取账号资料的权限/);
+  assert.ok(!/无效|过期/.test(res.error), `不应误报令牌无效：${res.error}`);
+});
+
+test('登录时网络错误不误报令牌无效', async (t) => {
+  process.env.CNB_API = 'http://127.0.0.1:9'; // 必然连不上
+  const plugin = await Cnb2ApiPlugin({ client: host(), options: {} });
+  const res = await plugin.auth.methods[0].authorize({
+    token: TOKEN, org: 'acme', repo: 'acme/my-gateway', proxyKey: PROXY_KEY,
+  });
+  assert.equal(res.type, 'failed');
+  assert.match(res.error, /暂时无法连接 CNB/);
+  assert.ok(!/无效|过期/.test(res.error), `不应误报令牌无效：${res.error}`);
+});
+
 test('登录问答不会卡在仓库题：宿主只回传题目 key 的答案', async (t) => {
   const world = makeWorld();
   const cnb = await startCnb(world);
@@ -822,6 +862,25 @@ test('start 工具可用（不再引用未定义的 ctx）', { timeout: 60_000 }
   const out = await plugin.tool.cnb2api_workspace_start.execute({});
   assert.match(out, /已拉起|已提交拉起|已经在运行/);
   assert.equal(world.startCalls >= 1, true);
+});
+
+test('换凭据时作废旧巡检：旧地址不会被写进新账号', async (t) => {
+  const world = makeWorld();
+  const cnb = await startCnb(world);
+  t.after(() => cnb.close());
+  process.env.CNB_API = cnb.base;
+
+  const plugin = await Cnb2ApiPlugin({ client: host(), options: {} });
+  const authA = account('alice | acme/my-gateway');
+  await plugin.auth.loader(async () => authA);           // 建立账号并取到地址
+  const before = await plugin.tool.cnb2api_workspace_status.execute({});
+  assert.match(before, /地址：aaaa/);
+
+  // 换令牌：状态必须整体作废，而不是留着旧地址与旧额度
+  world.logUri = 'https://bbbb2222-{{port}}.cnb.run';
+  await plugin.auth.loader(async () => account('alice | acme/my-gateway', { token: 'nk-other-token' }));
+  const after = await plugin.tool.cnb2api_workspace_status.execute({});
+  assert.ok(!/地址：aaaa/.test(after), `换凭据后不该保留旧地址：${after}`);
 });
 
 test('模型清单来自配置，带工具调用与上下文', async () => {

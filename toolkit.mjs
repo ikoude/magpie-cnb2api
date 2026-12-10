@@ -103,35 +103,70 @@ export function maskHost(host) {
 // ---------------------------------------------------------------------------
 
 /**
+ * 组织名的合法形态：字母、数字、连字符 `-`、下划线 `_`、句点 `.`，
+ * 且 `-` `_` `.` 都不能出现在开头或结尾。
+ *
+ * 为什么要显式校验：CNB 组织名可以是 `acme.com`、`my-org`、`my_org`，
+ * 而「句点」与「域名」在字符串层面长得一样——一旦把 `acme.com/repo` 当成
+ * `域名/path` 剥掉，组织名就整个丢了。
+ */
+export const ORG_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+
+/** 是否是合法组织名。 */
+export const isOrgName = (name) => ORG_NAME.test(String(name ?? ''));
+
+/**
  * 把用户能填的各种写法归一成 `org/repo`：
  *
  *   https://cnb.cool/<org>/<repo>            https://cnb.cool/<org>/<repo>/-/tree/main
- *   cnb.cool/<org>/<repo>                    git@cnb.cool:<org>/<repo>.git
+ *   git@cnb.cool:<org>/<repo>.git            cnb.cool/<org>/<repo>
  *   <org>/<repo>.git                         /<org>/<repo>
  *   <org>/<repo>                             <repo>（组织留给调用方补）
+ *
+ * 主机名只在它确实是主机名时才剥：`cnb.cool/acme/gw` 要剥掉主机，但
+ * `acme.com/gw` 里 `acme.com` 本身就是合法组织名，剥了就等于换了个仓库。
+ * 判断依据是段数——带协议时必剥；裸输入只在剥掉后还剩两段以上时才剥。
  */
 export function normalizeRepo(input) {
-  let s = String(input || '').trim();
-  if (!s) return '';
-  s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ''); // https://
-  s = s.replace(/^git@[^:]+:/i, ''); //            git@host:
-  s = s.replace(/^[^/]+\.[a-z]{2,}\//i, ''); //    cnb.cool/
-  s = s.replace(/^\/+/, '');
-  const m = s.match(/^([^/]+)\/([^/?#]+)/);
-  if (!m) {
-    const only = s.replace(/\.git$/i, '').replace(/[/?#].*$/, '');
-    return /^[\w.-]+$/.test(only) ? only : '';
+  let value = String(input || '').trim();
+  if (!value) return '';
+
+  const explicitUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
+  value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ''); // 协议
+  value = value.replace(/^git@[^:]+:/i, ''); //               git@host:
+  value = value.replace(/^\/+/, ''); //                     前导斜杠
+
+  const host = value.match(/^([^/?#]+)\.([a-z]{2,})\/(.*)$/i);
+  if (host && (explicitUrl || host[3].split('/').filter(Boolean).length >= 2)) {
+    value = host[3].replace(/^\/+/, '');
   }
-  const org = m[1].replace(/\.git$/i, '');
-  const repo = m[2].replace(/\.git$/i, '');
-  return org && repo ? `${org}/${repo}` : '';
+
+  const match = value.match(/^([^/?#]*)\/+(.*)$/);
+  if (!match) {
+    // 没有斜杠：只可能是裸仓库名
+    const bare = value.replace(/\.git$/i, '').replace(/[/?#].*$/, '');
+    return /^[\w.-]+$/.test(bare) ? bare : '';
+  }
+  const org = match[1].replace(/\.git$/i, '');
+  const rest = match[2].replace(/^\/+/, '');
+  const repo = (rest.match(/^[^/?#]+/)?.[0] || '').replace(/\.git$/i, '');
+  if (!org) return '';
+  // `acme/` 只有组织没有仓库：保留组织名，交给调用方补全仓库
+  if (!repo) return isOrgName(org) ? org : '';
+  return `${org}/${repo}`;
 }
 
-/** `org/repo` 的组织部分；不完整时给空串。 */
-export const orgOf = (repo) => {
-  const s = String(repo || '');
-  if (!s.includes('/')) return '';
-  return s.split('/')[0] || '';
+/**
+ * `org/repo` 的组织部分；没有斜杠（裸仓库名）或不合法时给空串。
+ *
+ * 必须要求有斜杠：否则 `my-gw` 这种裸仓库名也会被当成组织，
+ * 后续「按组织过滤工作区」就会把整个列表筛空。
+ */
+export const orgOf = (slug) => {
+  const value = String(slug ?? '');
+  if (!value.includes('/')) return '';
+  const first = value.split('/')[0];
+  return isOrgName(first) ? first : '';
 };
 
 // ---------------------------------------------------------------------------
@@ -212,8 +247,13 @@ export function accountsFor(username, orgs, repoByOrg = {}) {
 
 const num = (v) => {
   if (v == null) return null;
-  const n = typeof v === 'object' ? Number(v.total ?? NaN) : Number(v);
-  return Number.isFinite(n) ? n : null;
+  // `{total: null}` / `{total: ''}`：字段在、值却是空的。
+  // 直接 Number(null) 会得到 0，被算成「总额 0 → 可用 0 → 额度用尽」，
+  // 于是启动被闸门拦住——违背「查不到就放行」的设计。显式当作缺失。
+  const raw = typeof v === 'object'
+    ? (v.total === null || v.total === undefined ? NaN : Number(v.total))
+    : Number(v === '' ? NaN : v);
+  return Number.isFinite(raw) ? raw : null;
 };
 
 const positive = (v) => {
@@ -432,6 +472,14 @@ export function missingScopes(text) {
  * 插件启动后主动探测一遍，把缺少的权限用人话报出来，免得用户对着 403 猜。
  */
 export const PERMISSIONS = [
+  {
+    scope: 'account-profile:r',
+    need: 'required',
+    label: '账号资料',
+    why: '登录时用 /user 校验令牌并读出用户名，账号标识依赖它。',
+    endpoint: 'GET /user',
+    missing: '无法完成登录校验（会被误报为令牌无效）',
+  },
   {
     scope: 'repo-cnb-trigger:r',
     need: 'required',

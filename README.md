@@ -107,14 +107,19 @@ magpie plugin login cnb2api
 
 | Scope | 用途 | 缺少的后果 |
 |---|---|---|
-| `repo-cnb-trigger:r` | 读启动日志，从 `PROXY_URI=` 提取地址 | **不可用**：拿不到地址 |
+| `account-profile:r` | 登录时用 `/user` 校验令牌、读出用户名 | **不可用**：登录校验失败 |
 | `account-engage:r` | 列出工作区 | **不可用**：找不到工作区 |
+| `repo-cnb-trigger:r` | 读启动日志，从 `PROXY_URI=` 提取地址 | **不可用**：拿不到地址 |
 | `repo-cnb-trigger:rw` | 拉起已停止的工作区 | 地址还能跟随，但停了不会自动拉起 |
 | `group-resource:r` | 显示组织额度；启动前查额度 | 面板不显示额度，启动前也不再拦截 |
 | `account-engage:rw` | 停止工作区（省核时） | `idleStopMinutes` 与停止工具用不了 |
 
-最小可用组合：`repo-cnb-trigger:rw` + `account-engage:r`。
-插件启动时会自检一遍，缺哪一项、影响什么，都写进日志，不用对着 403 猜。
+最小可用组合：`account-profile:r` + `account-engage:r` + `repo-cnb-trigger:rw`
+（`rw` 已包含 `r`）。插件启动时会自检一遍，缺哪一项、影响什么，都写进日志，
+不用对着 403 猜。
+
+> 令牌有效但缺 `account-profile:r` 时，登录会明确说「令牌有效，但缺少读取账号资料
+> 的权限」，不会误报成「令牌无效或已过期」。
 
 ---
 

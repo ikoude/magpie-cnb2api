@@ -172,6 +172,9 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       // 最近一次额度结论：{ at, charge, error }
       credit: null,
       quotaBlocked: false,
+      // 凭据世代：换 token/PROXY_KEY 时 +1。异步流程（巡检、启动、恢复）
+      // 在 await 之后要核对它，避免把旧凭据的结论写进新凭据的账号。
+      generation: 0,
     };
   }
 
@@ -322,7 +325,8 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     if (slug) q.set('slug', slug);
     const res = await api(`/workspace/list?${q}`);
     const j = await res.json();
-    const list = j.list || j.data || [];
+    // 兼容裸数组 / {list} / {data} 三种返回结构
+    const list = Array.isArray(j) ? j : (j?.list || j?.data || []);
     // 服务端未必真按 slug 过滤，本地再筛一遍：宁可多这一步，也不能误用
     // 别的仓库的工作区（会去读错日志、甚至拉起错仓库）
     if (!slug || !slug.includes('/')) return list;
@@ -478,6 +482,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     // 同理：异步之后不再经过 Proxy，先抓 ctx
     const c = need();
     const { cfg: c2, state: st } = c;
+    const gen = st.generation;
 
     // 已在提交中 / 刚提交过：不再 POST，但确实还没拉起。
     // 用「同步占位」而不是只在 finally 里清：两个调用并发进来时都得看见它。
@@ -490,6 +495,8 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
 
     try {
       const gate = await quotaGate().catch(() => ({ ok: true, unknown: true }));
+      // 等待期间换了凭据：旧凭据的额度结论不能决定新账号能不能启动
+      if (gen !== st.generation) return { ok: false, stale: true };
       if (!gate.ok) {
         st.lastError = `${gate.why}：不会拉起工作区（补足额度后巡检会自动启动）`;
         if (!st.quotaBlocked) warn(c.label, st.lastError);
@@ -503,6 +510,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
         body: JSON.stringify({ branch: c2.branch }),
         timeout: 60000,
       });
+      if (gen !== st.generation) return { ok: false, stale: true };
       st.startedAt = Date.now();
       st.lastUsedAt = Date.now();
       st.paused = false;
@@ -519,6 +527,9 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       } else {
         warn(c.label, `拉起失败：${e.message}`);
       }
+      // 失败也记一次时间：否则每轮巡检都会重发一次写请求，日志被去重了
+      // 看不出来，实际每 2 分钟打一次 CNB 的 start 接口。
+      if (gen === st.generation) st.startedAt = Date.now();
       return { ok: false, why: e.message };
     } finally {
       // 失败就清掉「提交中」；成功时保留到 refresh 看到 running 为止
@@ -698,29 +709,35 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
 
   /** 解析并验活一次；成功则更新 state.uri。 */
   async function resolveUri(sn) {
+    const st = need().state;
+    const gen = st.generation;
     const uri = (await uriFromDetail(sn)) || (await uriFromLog(sn));
+    // 取地址期间换了凭据：新凭据的地址不能由旧的日志结论写回
+    if (gen !== st.generation) return false;
     if (!uri) {
-      state.lastError = '取不到地址（工作区可能还在启动）';
+      st.lastError = '取不到地址（工作区可能还在启动）';
       return false;
     }
 
     // 地址变了就立刻采用，哪怕这会儿还没通：新工作区刚起来时代理要几十秒才
     // 监听，如果因为「暂时不健康」就丢掉新地址，就会一直卡在已经失效的旧地址上。
-    if (uri !== state.uri) {
+    if (uri !== st.uri) {
       // 日志里也打码：日志常被贴出来求助，完整地址等于公开端点
-      say(ctxLabel(), `${state.uri ? '地址已更新' : '已就绪'}：${maskHost(hostOf(uri))}`);
-      state.uri = uri;
-      state.readySince = Date.now(); // 拿到新地址 = 工作区刚起来，空闲从这一刻起算
-      state.paused = false;
+      say(ctxLabel(), `${st.uri ? '地址已更新' : '已就绪'}：${maskHost(hostOf(uri))}`);
+      st.uri = uri;
+      st.readySince = Date.now(); // 拿到新地址 = 工作区刚起来，空闲从这一刻起算
+      st.paused = false;
     }
 
     if (!(await health(uri))) {
-      state.lastError = `地址尚未就绪：${maskHost(hostOf(uri))}`;
+      if (gen !== st.generation) return false;
+      st.lastError = `地址尚未就绪：${maskHost(hostOf(uri))}`;
       return false;
     }
-    state.lastError = null;
-    state.failures = 0;
-    state.recovering = false;
+    if (gen !== st.generation) return false;
+    st.lastError = null;
+    st.failures = 0;
+    st.recovering = false;
     return true;
   }
 
@@ -730,6 +747,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     // 所以后面一律读写 ctx.state / ctx.cfg，不再经过 Proxy。
     const c = need();
     const { cfg: c2, state: st } = c;
+    const gen = st.generation;
     st.lastCheck = Date.now();
     if (!c2.token) {
       // 不能设 fatal：config 阶段 token 还读不到（只存在于登录信息里），
@@ -749,11 +767,13 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
         st.lastError = `自动发现仓库失败：${humanize(e, c2.repo)}`;
         return st;
       }
+      if (gen !== st.generation) return st;
     }
     if (!c2.org) c2.org = orgOf(c2.repo);
 
     try {
       const ws = await pickWorkspace();
+      if (gen !== st.generation) return st;
       if (!ws) {
         st.status = 'none';
         // 先确认仓库到底存不存在：填错名字时不该反复尝试拉起
@@ -810,6 +830,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       // 而 readySince 是在 resolveUri 里拿到地址时才写的。
       await checkIdle();
     } catch (e) {
+      if (gen !== st.generation) return st;
       st.failures += 1;
       st.lastError = humanize(e, c2.repo);
       // 401 = token 本身无效，403 = 权限不够：两者都不会因为等待而好转
@@ -883,12 +904,25 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
   }
 
   // 定时器按账号各起一个：巡检周期、工作区、地址都独立。
+  //
+  // 周期随时按当前 cfg.checkSeconds 重建：该字段是可热改的，留着旧周期
+  // 会让「保存了但没生效」看起来像 bug。
   function ensureTimer(ctx) {
     const st = ctx.state;
+    const wantMs = ctx.cfg.checkSeconds * 1000;
+    if (st.timer) {
+      if (st.timerMs === wantMs) {
+        // 周期没变
+      } else {
+        clearInterval(st.timer);
+        st.timer = null;
+      }
+    }
     if (!st.timer) {
+      st.timerMs = wantMs;
       st.timer = setInterval(() => {
         tick(ctx).catch(() => {});
-      }, ctx.cfg.checkSeconds * 1000);
+      }, wantMs);
       st.timer?.unref?.();
     }
     // 第一次调用时立刻跑一轮，不等到下一个周期（登录后不发消息也能拿到状态）
@@ -945,16 +979,34 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
         cfg.token = nextToken || cfg.token;
         cfg.proxyKey = nextKey || cfg.proxyKey;
         chargeCache.clear();
-        state.uri = null;
-        state.sn = null;
-        state.status = null;
-        state.lastError = null;
-        state.fatal = false; // 之前永不重置，改好配置也得重启
-        state.failures = 0;
-        state.lastCheck = 0;
-        state.reported = false;
-        state.discovering = null;
-        state.quotaBlocked = false;
+        const g = (state.generation || 0) + 1;
+        // 整份清单一起清：只清 uri/sn 会留下旧凭据的额度结论与「启动中」标记，
+        // 切换瞬间面板与工具仍报上一个账号的状态。
+        Object.assign(state, {
+          uri: null,
+          sn: null,
+          status: null,
+          lastError: null,
+          lastCheck: 0,
+          starting: false,
+          startedAt: 0,
+          recovering: false,
+          recoveringPromise: null,
+          autoStartBlocked: false,
+          stopBlocked: false,
+          fatal: false, // 之前永不重置，改好配置也得重启
+          failures: 0,
+          reported: false,
+          permissionWarning: null,
+          readySince: 0,
+          paused: false,
+          stoppedReason: null,
+          stopping: false,
+          credit: null,
+          quotaBlocked: false,
+          discovering: null,
+          generation: g,
+        });
         if (state.timer) state.readyPromise = tick(ctx);
       }
       return ctx;
@@ -981,6 +1033,12 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
 
     const lacking = [];
     let verifyFailed = '';
+    try {
+      // 登录校验用的 /user：缺 account-profile:r 也算缺必需权限
+      await api('/user');
+    } catch (e) {
+      if (e?.permission) lacking.push(...e.scopes);
+    }
     try {
       await api('/workspace/list?page=1&page_size=1');
     } catch (e) {
@@ -1041,19 +1099,41 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     const key = fingerprint(token);
     const hit = repoCache.get(key);
     if (hit && Date.now() - hit.at < 60_000) return hit.repos;
-    const res = await fetch(`${cnbApi()}/user/repos?page=1&page_size=100`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) return null;
-    const j = await res.json();
-    const items = Array.isArray(j) ? j : j?.list || [];
-    const repos = items
-      .map((r) => normalizeRepo(r.path || (r.owner && r.name ? `${r.owner}/${r.name}` : r.name)))
-      .filter(Boolean);
+
+    const head = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+    const repos = [];
+    const seen = new Set();
+    // 必须翻页：只取第一页会让「超过 100 个仓库」的账号在组织下拉里漏条目。
+    const pageSize = 100;
+    for (let page = 1; page <= 20; page += 1) {
+      const query = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+      const res = await fetch(`${cnbApi()}/user/repos?${query}`, {
+        headers: head,
+        signal: AbortSignal.timeout(15000),
+      }).catch(() => null);
+      if (!res?.ok) return page === 1 ? null : repos;
+
+      const j = await res.json().catch(() => null);
+      const rows = Array.isArray(j) ? j : (j?.list || j?.data || []);
+      for (const r of rows) {
+        const path = String(r?.path || '').trim()
+          || (r?.name && r?.owner ? `${r.owner}/${r.name}` : '')
+          || String(r?.name || '');
+        const repo = normalizeRepo(path);
+        if (repo && !seen.has(repo)) { seen.add(repo); repos.push(repo); }
+      }
+      if (!rows.length) break;
+      const hasMore = j?.hasMore ?? j?.has_more;
+      if (hasMore === false) break;
+      if (hasMore === undefined && rows.length < pageSize) break;
+      const total = Number(j?.total);
+      if (Number.isFinite(total) && repos.length >= total) break;
+    }
+
     repoCache.set(key, { at: Date.now(), repos });
     return repos;
   }
+
 
   /**
    * 组织列表：合并「仓库路径前缀」与「/user/groups」两处来源，单看任一处都会漏。
@@ -1084,17 +1164,22 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       const o = orgOf(p);
       if (o) orgs.add(o);
     }
+    // 组织也要翻页：加入的组织超过 50 个时，只取第一页会漏掉后面的。
     try {
-      const g = await fetch(`${cnbApi()}/user/groups?page=1&page_size=50`, {
-        headers: head,
-        signal: AbortSignal.timeout(12000),
-      });
-      if (g.ok) {
-        const j = await g.json();
-        for (const x of Array.isArray(j) ? j : j?.list || []) {
+      for (let page = 1; page <= 20; page += 1) {
+        const q = new URLSearchParams({ page: String(page), page_size: '50' });
+        const g = await fetch(`${cnbApi()}/user/groups?${q}`, {
+          headers: head,
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!g.ok) break;
+        const j = await g.json().catch(() => null);
+        const rows = Array.isArray(j) ? j : (j?.list || j?.data || []);
+        for (const x of rows) {
           const p = x?.path || x?.name;
-          if (p) orgs.add(p);
+          if (p) orgs.add(String(p).trim());
         }
+        if (rows.length < 50) break;
       }
     } catch {
       /* 忽略 */
@@ -1124,7 +1209,8 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     let list = [];
     if (res?.ok) {
       const j = await res.json().catch(() => null);
-      list = (j?.list || j?.data || []).filter((w) => orgOf(slugOf(w)) === org);
+      const rows = Array.isArray(j) ? j : (j?.list || j?.data || []);
+      list = rows.filter((w) => orgOf(slugOf(w)) === org);
     }
 
     const byRepo = new Map();
@@ -1163,17 +1249,35 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     const key = fingerprint(token);
     if (seen.has(key)) return seen.get(key);
     const head = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
-    const res = await fetch(`${cnbApi()}/user`, { headers: head, signal: AbortSignal.timeout(15000) });
+
+    let res;
+    try {
+      res = await fetch(`${cnbApi()}/user`, { headers: head, signal: AbortSignal.timeout(15000) });
+    } catch (e) {
+      // 网络错误不是「令牌无效」：让用户跑去重新生成令牌只会白折腾一次。
+      throw new Error(`暂时无法连接 CNB（${e.message}），请稍后重试`);
+    }
+
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       const scopes = missingScopes(body);
-      throw new Error(
-        res.status === 401
-          ? 'CNB 访问令牌无效或已过期（401）——请到 CNB → 头像 → 访问令牌 重新生成'
-          : `无法从令牌读出 CNB 身份（/user HTTP ${res.status}${scopes.length ? `，缺 ${scopes.join('、')}` : ''}）`,
-      );
+      if (res.status === 401) {
+        throw new Error('CNB 访问令牌无效或已过期（401）——请到 CNB → 头像 → 访问令牌 重新生成');
+      }
+      if (res.status === 403) {
+        // 403 是权限不足（缺 account-profile:r），令牌本身是有效的
+        throw new Error(
+          `令牌有效，但缺少读取账号资料的权限（account-profile:r）`
+            + `${scopes.length ? `：${scopes.join('、')}` : ''}。请到 CNB → 头像 → 访问令牌 → 编辑勾上后重试`,
+        );
+      }
+      if (res.status >= 500) {
+        throw new Error(`CNB 暂时不可用（/user HTTP ${res.status}），请稍后重试`);
+      }
+      throw new Error(`无法从令牌读出 CNB 身份（/user HTTP ${res.status}）`);
     }
-    const me = await res.json();
+
+    const me = await res.json().catch(() => null);
     if (!me?.username) throw new Error('CNB 的 /user 没有返回 username，无法确定这是谁的账号');
     const id = { uid: me.id != null ? String(me.id) : '', username: String(me.username) };
     seen.set(key, id);
