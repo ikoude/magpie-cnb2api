@@ -1,6 +1,6 @@
 {
   "name": "magpie-cnb2api",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Uses the cnb2api gateway in your own CNB workspace as a magpie provider: follows the address that changes on every restart, brings a stopped workspace back, and shows each organization's AI credits and core-hours. Accounts are keyed by \"username | org/repo\", never by email.",
   "license": "MIT",
   "repository": {

@@ -790,6 +790,9 @@ test('用量面板：进度条用 已用 + 预扣，额度按组织分开', asyn
   assert.equal(credits.limit, 1166);
   assert.equal(credits.unit, 'cr');
   assert.ok(credits.used > 0 && credits.used < 1);
+  // 百分比要带前缀，避免和余量读反；预扣为 0 时不出现噪音
+  assert.match(credits.display, /可用 1159\.2/);
+  assert.match(credits.display, /已用 0\.\d%/);
 });
 
 test('额度查不到时写明原因，不拿 0 冒充', async (t) => {

@@ -166,6 +166,10 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       permissionWarning: null,
       lastUsedAt: 0,
       readySince: 0,
+      // 探活缓存：地址换了或凭据换了都要作废，否则「刚探过」的 TTL 会撒谎
+      healthBase: null,
+      healthAt: 0,
+      healthOk: false,
       paused: false,
       stoppedReason: null,
       stopping: false,
@@ -387,14 +391,26 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     }
   }
 
+  // 探活结果缓存很短：一次巡检里 resolveUri 已探过，面板再探一遍就是重复请求。
+  // 地址变了就作废缓存（见 resolveUri）。
+  const HEALTH_TTL_MS = 5000;
+
   async function health(base, ms = HEALTH_MS) {
+    const st = need().state;
+    if (st.healthBase === base && st.healthAt && Date.now() - st.healthAt < HEALTH_TTL_MS) {
+      return st.healthOk === true;
+    }
+    let ok = false;
     try {
       const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(ms), redirect: 'manual' });
-      if (res.status !== 200) return false;
-      return /"status"\s*:\s*"ok"/.test(await res.text());
+      if (res.status === 200) ok = /"status"\s*:\s*"ok"/.test(await res.text());
     } catch {
-      return false;
+      ok = false;
     }
+    st.healthBase = base;
+    st.healthAt = Date.now();
+    st.healthOk = ok;
+    return ok;
   }
 
   // -------------------------------------------------------------------------
@@ -579,6 +595,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     if (Date.now() - since < limitMs) return;
     // 停之前再确认一次确实没有新请求进来（并发场景下 lastUsedAt 可能刚被刷新）
     if (state.lastUsedAt > since) return;
+    // 探活走 TTL 缓存：同一轮巡检里 resolveUri 刚探过，这里基本不再发请求
     if (state.uri && !(await health(state.uri, 3000))) return; // 已经挂了，交给正常流程
     await stopWorkspace('idle');
   }
@@ -725,16 +742,19 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       // 日志里也打码：日志常被贴出来求助，完整地址等于公开端点
       say(ctxLabel(), `${st.uri ? '地址已更新' : '已就绪'}：${maskHost(hostOf(uri))}`);
       st.uri = uri;
+      st.healthBase = null; // 换了地址，旧的探活结论作废
+      st.healthAt = 0;
       st.readySince = Date.now(); // 拿到新地址 = 工作区刚起来，空闲从这一刻起算
       st.paused = false;
     }
 
-    if (!(await health(uri))) {
-      if (gen !== st.generation) return false;
+    const alive = await health(uri);
+    // 探活期间换了凭据：结论属于旧账号，整段丢弃（含「已就绪」日志）
+    if (gen !== st.generation) return false;
+    if (!alive) {
       st.lastError = `地址尚未就绪：${maskHost(hostOf(uri))}`;
       return false;
     }
-    if (gen !== st.generation) return false;
     st.lastError = null;
     st.failures = 0;
     st.recovering = false;
@@ -999,6 +1019,9 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
           reported: false,
           permissionWarning: null,
           readySince: 0,
+          healthBase: null,
+          healthAt: 0,
+          healthOk: false,
           paused: false,
           stoppedReason: null,
           stopping: false,
@@ -1773,34 +1796,58 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
             out.error = `查不到额度 · ${q.error || '仓库未确定'}`;
             return out;
           }
-          const c = q.charge.credit;
           let creditsWindow = null;
-          if (c && c.used != null) {
-            creditsWindow = {
-              name: `AI credits · ${org} ${num1((c.used ?? 0) + c.frozen)}/${num1(c.total)} cr`,
-              // used 是**百分比 0–100**，不是已用量：它是进度条的开关
-              used: Math.min(100, Math.max(0, round1((c.used ?? 0) + c.frozen) / (c.total || 1) * 100)),
-              amount: round1((c.used ?? 0) + c.frozen),
-              limit: round1(c.total),
-              unit: 'cr',
-              display: [
-                bonusPart(c.bonus, c.bonusDesc, c.bonusExpire, c.bonusExpired),
-                `预扣 ${num1(c.frozen)}`,
-                `可用 ${num1(c.remain)}`,
-              ].filter(Boolean).join(' · '),
-            };
-            out.windows.push(creditsWindow);
+          // 额度窗口：名称给「已用/额度」，文字给「余量 · 已用 xx%」。
+          // 同一份账里既摆余量又摆已耗百分比最容易被读反，所以百分比带前缀。
+          {
+            const c = q.charge.credit;
+            if (c) {
+              const total = Number(c.total);
+              const known = Number.isFinite(total) && total > 0;
+              const consumed = c.used == null ? null : round1(c.used + c.frozen);
+              const pct = known && consumed != null ? Math.min(100, (consumed / total) * 100) : null;
+              if (consumed != null) {
+                const w = {
+                  name: `AI credits · ${org} ${num1(consumed)}/${num1(total)} cr`,
+                  // used 是**百分比 0–100**，不是已用量：它是进度条的开关
+                  used: pct == null ? 0 : round1(pct),
+                  amount: consumed,
+                  limit: round1(total),
+                  unit: 'cr',
+                  display: [
+                    `可用 ${num1(c.remain)}`,
+                    pct == null ? '额度未知' : `已用 ${pct.toFixed(1)}%`,
+                    c.frozen ? `预扣 ${num1(c.frozen)}` : '',
+                    bonusPart(c.bonus, c.bonusDesc, c.bonusExpire, c.bonusExpired),
+                  ].filter(Boolean).join(' · '),
+                };
+                out.windows.push(w);
+                creditsWindow = w;
+              }
+            }
           }
-          const d = q.charge.devHours;
-          if (d && d.used != null) {
-            out.windows.push({
-              name: `dev core-hours · ${org} ${num1((d.used ?? 0) + d.frozen)}/${num1(d.total)} h`,
-              used: Math.min(100, Math.max(0, round1((d.used ?? 0) + d.frozen) / (d.total || 1) * 100)),
-              amount: round1((d.used ?? 0) + d.frozen),
-              limit: round1(d.total),
-              unit: 'h',
-              display: [`预扣 ${num1(d.frozen)}`, `可用 ${num1(d.remain)}`].join(' · '),
-            });
+          {
+            const d = q.charge.devHours;
+            if (d) {
+              const total = Number(d.total);
+              const known = Number.isFinite(total) && total > 0;
+              const consumed = d.used == null ? null : round1(d.used + d.frozen);
+              const pct = known && consumed != null ? Math.min(100, (consumed / total) * 100) : null;
+              if (consumed != null) {
+                out.windows.push({
+                  name: `dev core-hours · ${org} ${num1(consumed)}/${num1(total)} h`,
+                  used: pct == null ? 0 : round1(pct),
+                  amount: consumed,
+                  limit: round1(total),
+                  unit: 'h',
+                  display: [
+                    `可用 ${num1(d.remain)}`,
+                    pct == null ? '额度未知' : `已用 ${pct.toFixed(1)}%`,
+                    d.frozen ? `预扣 ${num1(d.frozen)}` : '',
+                  ].filter(Boolean).join(' · '),
+                });
+              }
+            }
           }
           // 余额告警只是提示，不是账号故障：写进额度窗口的文字，
           // 不占用 out.error（那会被宿主当成账号出错）。
