@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.2.3
+
+全面复审：修了几处会真实影响行为的缺陷，并清掉一批死代码。
+
+### 修复
+
+- **凭据切换后漏重置**：重置清单少了 `lastUsedAt`（空闲计时沿用旧账号），
+  且清单与 `newState()` 字段不再一一对应；补 `lastUsedAt` 并加注释说明同步要求。
+- **`ensureTimer` 重复巡检**：`loader` 与 `usage` 各调一次，每次都会踢一轮巡检，
+  等于按面板刷新频率打 CNB 接口。改为只在新建定时器时踢一轮。
+- **`discoverOnce` 缓存已完成的 Promise**：仓库改名/删除后再也不重新识别。
+  改为结束时一律清掉，用状态字段表达结论。
+- **`checkIdle` 空闲基准**：`lastUsedAt || readySince` 在两者并存时取错起点，
+  改为取较大值。
+- **`annotate` 失败返回不可用响应**：正文读失败时原 Response 已不可复用，
+  改为返回明确的错误响应。
+- **上游鉴权头合并**：`init.headers` 为普通对象时 `headers.has()` 不存在，
+  统一先用 `Headers` 归一。
+
+### 清理
+
+- 删除死字段：`state.credit`、`stopBlocked`、`book()` 的六个 `*Base`、
+  `credit.free`；删除死函数 `clamp100`、`strip`。
+- `materialize` / `ORG_NAME` / `isOrgName` 降为模块内私有（无外部调用者）。
+- `forEachAccount` 去掉从未使用的 `label` 参数。
+- 额度窗口的重复构造抽成 `quotaWindow()`，工具里的额度文本抽成 `quotaLine()`。
+- `expandBareRepo` 不再重复拉两次工作区列表。
+- 组织额度提示封顶 40 次查询；登录时的仓库日志校验改为 4 路并发并设上限。
+
+### 测试
+
+- 73 项（新增 `quotaWindow` 3 项）。
+
 ## 0.2.2
 
 同步 `dsh-cnb2api` 0.9.15–0.9.19 中可复用的通用修复（其余为 dsh-Go 原生界面与 UI，

@@ -20,6 +20,7 @@ import {
   parseAccountId,
   pickUri,
   pickUriFromLog,
+  quotaWindow,
   settleCharge,
   specialOf,
 } from '../toolkit.mjs';
@@ -257,6 +258,30 @@ test('保底线以下才提示，提示里带得出真实数字', () => {
 test('阈值 0 表示关闭提示', () => {
   const c = settleCharge({ credit_in_milli: { total: 1000 } }, { credit_in_milli: 1000 });
   assert.equal(creditNotice(c, 0), null);
+});
+
+test('额度窗口：标题给已用/总额，文字给余量与带前缀的百分比', () => {
+  const charge = settleCharge(QUOTA, VOLUME, SPECIAL);
+  const w = quotaWindow(charge.credit, { name: 'AI credits · acme', unit: 'cr' });
+  assert.match(w.name, /^AI credits · acme 1120\.7\/1166 cr$/);
+  assert.match(w.display, /可用 45\.4/);
+  assert.match(w.display, /已用 96\.1%/);
+  assert.equal(w.unit, 'cr');
+  assert.ok(w.used > 90 && w.used <= 100);
+});
+
+test('额度窗口：已用量缺失时不画进度条、写「额度未知」', () => {
+  // 只有总额、没有 used
+  const charge = settleCharge({ credit_in_milli: { total: 1000000 } }, {});
+  assert.equal(quotaWindow(charge.credit, { name: 'x', unit: 'cr' }), null);
+  const w = quotaWindow({ total: 100, used: null, frozen: 0, remain: 100 }, { name: 'x', unit: 'cr' });
+  assert.equal(w, null);
+});
+
+test('额度窗口：预扣为 0 时不出现噪音', () => {
+  const w = quotaWindow({ total: 100, used: 10, frozen: 0, remain: 90 }, { name: 'x', unit: 'cr' });
+  assert.ok(!/预扣/.test(w.display), w.display);
+  assert.match(w.display, /已用 10\.0%/);
 });
 
 test('数字显示：整数不拖 .0，小数留一位', () => {

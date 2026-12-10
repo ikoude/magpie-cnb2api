@@ -26,11 +26,10 @@ const LOG_URI = /PROXY_URI\s*[:=]\s*["']?(https?:\/\/\S+)/gi;
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 
 // 模板端口 {{port}} 直接当域名会得到非法主机名，必须换成真实端口。
-export const materialize = (u, port = 9001) =>
+const materialize = (u, port = 9001) =>
   u == null ? null : String(u).trim().replace(/\{\{\s*port\s*\}\}/gi, String(port));
 
 const plain = (s) => String(s ?? '').replace(ANSI, '');
-const strip = (u) => String(u || '').trim().replace(/\/+$/, '');
 
 /** 从任意一段文本里抠出 cnb.run 地址，补成 https://<host>；认不出返回 null。 */
 export function pickUri(text, port = 9001) {
@@ -110,10 +109,10 @@ export function maskHost(host) {
  * 而「句点」与「域名」在字符串层面长得一样——一旦把 `acme.com/repo` 当成
  * `域名/path` 剥掉，组织名就整个丢了。
  */
-export const ORG_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+const ORG_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 /** 是否是合法组织名。 */
-export const isOrgName = (name) => ORG_NAME.test(String(name ?? ''));
+const isOrgName = (name) => ORG_NAME.test(String(name ?? ''));
 
 /**
  * 把用户能填的各种写法归一成 `org/repo`：
@@ -272,8 +271,6 @@ export const num1 = (n) => {
 const pct = (part, whole) =>
   whole != null && whole > 0 && part != null ? (part / whole) * 100 : null;
 
-const clamp100 = (v) => (v == null ? null : Math.min(100, Math.max(0, round1(v))));
-
 /**
  * 从 {credit, credit_desc, credit_expire} 这类三元组里取有效项。
  *
@@ -316,12 +313,6 @@ function book(totalBase, usedBase, frozenBase, bonus, scale) {
   const base = special != null ? totalBase - special : totalBase;
   const remain = Math.max(0, totalBase - (usedBase || 0) - frozen);
   return {
-    totalBase,
-    usedBase,
-    frozenBase: frozen,
-    specialBase: special,
-    baseBase: base,
-    remainBase: remain,
     usedPct: pct(usedBase, totalBase),
     usedFrozenPct: pct((usedBase || 0) + frozen, totalBase),
     total: totalBase / scale,
@@ -355,10 +346,7 @@ export function settleCharge(quota, volume, special, now = Date.now()) {
     specialOf(special, 'credit', 1, null, now), // credit 单位是 credit，不是 milli
     1000,
   );
-  if (credit) {
-    credit.free = num(quota?.credit_in_milli?.free);
-    out.credit = credit;
-  }
+  if (credit) out.credit = credit;
 
   // compute_develop_corehour 的说明字段是 compute_develop_desc（没有 _corehour）
   const dev = book(
@@ -387,6 +375,56 @@ export function creditNotice(charge, floorPercent, label = '') {
   const who = label ? `${label} ` : '';
   return `${who}额度告急：已用 ${num1((c.used ?? 0) + c.frozen)}/${num1(c.total)} cr`
     + `（${leftPct.toFixed(2)}% 剩余），仅剩 ${num1(c.remain)} cr`;
+}
+
+/**
+ * 一份额度账目 → 一个 magpie 用量窗口。
+ *
+ * 两处细节是踩过坑才定下来的：
+ *   - 名称给「已用/额度 + 单位」，进度条的数字与标题一致；
+ *   - 文字里百分比带「已用」前缀——同一行既摆余量又摆裸百分比会被读反；
+ *   - 已用量缺失时不画进度条（used 给 0 冒充会被当成「用了 0%」），
+ *     文字显式写「额度未知」。
+ *
+ * @param {object} book - settleCharge 的一笔账（credit 或 devHours）。
+ * @param {object} opts - 显示参数。
+ * @param {string} opts.name - 窗口基础名，例如 `AI credits · acme`。
+ * @param {string} opts.unit - 单位，`cr` 或 `h`。
+ * @param {string} [opts.extra] - 追加到文字里的段落（例如赠送说明）。
+ * @returns {object|null} 窗口对象；没有可用数据时 null。
+ */
+export function quotaWindow(book, { name, unit, extra = '' } = {}) {
+  if (!book || book.used == null) return null;
+  const total = Number(book.total);
+  const known = Number.isFinite(total) && total > 0;
+  const consumed = round1(book.used + book.frozen);
+  const pct = known ? Math.min(100, (consumed / total) * 100) : null;
+  return {
+    name: `${name} ${num1(consumed)}/${num1(total)} ${unit}`,
+    // used 是**百分比 0–100**，不是已用量：它是进度条的开关
+    used: pct == null ? 0 : round1(pct),
+    amount: consumed,
+    limit: round1(total),
+    unit,
+    display: [
+      `可用 ${num1(book.remain)}`,
+      pct == null ? '额度未知' : `已用 ${pct.toFixed(1)}%`,
+      book.frozen ? `预扣 ${num1(book.frozen)}` : '',
+      extra,
+    ].filter(Boolean).join(' · '),
+  };
+}
+
+/**
+ * 一条纯文字额度明细（给工具输出用）：`已用 X + 预扣 Y / 总额 Z cr，可用 W cr`。
+ * 已用量取不到时不给假数字，改写「总额 … 可用 …（已用量未取到）」。
+ */
+export function quotaLine(book, unit = 'cr') {
+  if (!book) return '';
+  const total = num1(book.total);
+  const remain = num1(book.remain);
+  if (book.used == null) return `总额 ${total} ${unit}，可用 ${remain} ${unit}（已用量未取到）`;
+  return `已用 ${num1(book.used)} + 预扣 ${num1(book.frozen)} / ${total} ${unit}，可用 ${remain} ${unit}`;
 }
 
 // ---------------------------------------------------------------------------
