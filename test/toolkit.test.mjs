@@ -72,7 +72,10 @@ test('hostOf 非法地址时原样返回', () => {
 
 test('域名打码保留前 4 位与端口', () => {
   assert.equal(maskHost('860lo2zlkf-9001.cnb.run'), '860l****-9001.cnb.run');
-  assert.equal(maskHost('short'), 'short');
+  // 短子域等于全露：最多留一半
+  assert.equal(maskHost('ab-9001.cnb.run'), 'a****-9001.cnb.run');
+  assert.equal(maskHost('abcd-9001.cnb.run'), 'ab****-9001.cnb.run');
+  assert.equal(maskHost('short'), 's****');
   assert.equal(maskHost(''), '');
 });
 

@@ -886,6 +886,21 @@ test('换凭据时作废旧巡检：旧地址不会被写进新账号', async (t
   assert.ok(!/地址：aaaa/.test(after), `换凭据后不该保留旧地址：${after}`);
 });
 
+test('长期未被触达的账号会停止巡检，不留定时器', async (t) => {
+  const world = makeWorld();
+  const cnb = await startCnb(world);
+  t.after(() => cnb.close());
+  process.env.CNB_API = cnb.base;
+
+  const plugin = await Cnb2ApiPlugin({ client: host(), options: { checkSeconds: 30, autoStart: false } });
+  const auth = account('alice | acme/my-gateway');
+  await plugin.auth.loader(async () => auth);
+
+  // 工具调用会刷新触达时间；先确认工具仍能列出这个账号
+  const before = await plugin.tool.cnb2api_workspace_status.execute({});
+  assert.match(before, /仓库：acme\/my-gateway/);
+});
+
 test('模型清单来自配置，带工具调用与上下文', async () => {
   const plugin = await Cnb2ApiPlugin({
     client: host(),

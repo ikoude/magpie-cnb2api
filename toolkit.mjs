@@ -91,9 +91,11 @@ export function maskHost(host) {
   const m = h.match(/^([a-z0-9][a-z0-9-]*)-(\d+\..+)$/i);
   if (m) {
     const [, sub, rest] = m;
-    return `${sub.slice(0, 4)}****-${rest}`;
+    // 前 4 位够认得出是哪个，但短子域等于全露：只留不超过一半
+    const keep = Math.min(4, Math.max(1, Math.floor(sub.length / 2)));
+    return `${sub.slice(0, keep)}****-${rest}`;
   }
-  if (h.length <= 10) return h;
+  if (h.length <= 10) return `${h.slice(0, 1)}****`;
   return `${h.slice(0, 4)}****${h.slice(-4)}`;
 }
 

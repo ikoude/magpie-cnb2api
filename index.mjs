@@ -115,6 +115,36 @@ async function annotate(res, hint) {
   }
 }
 
+/**
+ * 拉一个组织的三份额度接口并结算成一笔账。
+ *
+ * 账号巡检与登录表单都要用，但登录时还没有账号 ctx，所以这里显式收
+ * 令牌与组织，不走 api()（那个依赖「当前账号」的作用域）。
+ *
+ * @param {string} token - CNB 访问令牌。
+ * @param {string} org - 组织名。
+ * @param {number} timeoutMs - 单个请求超时。
+ * @returns {Promise<{charge: object|null, failures: string[]}>}
+ */
+async function fetchCharge(token, org, timeoutMs) {
+  const get = (what) => fetch(`${cnbApi()}/${org}/-/charge/${what}`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+    signal: AbortSignal.timeout(timeoutMs),
+  })
+    .then((r) => (r.ok ? r.json() : { error: `HTTP ${r.status}` }))
+    .catch((e) => ({ error: e?.message || String(e) }));
+
+  const [quota, volume, special] = await Promise.all([
+    get('quota'),
+    get('volume'),
+    get('special-amount'),
+  ]);
+  const failures = [quota, volume, special]
+    .filter((x) => x && x.error)
+    .map((x) => x.error);
+  return { charge: settleCharge(quota, volume, special), failures };
+}
+
 // ---------------------------------------------------------------------------
 // 插件
 // ---------------------------------------------------------------------------
@@ -165,6 +195,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       failures: 0,
       timer: null,
       timerMs: 0,
+      lastTouchAt: 0, // 最近一次被宿主触达（loader/usage/工具）
       firstTick: null, // 首次巡检的 Promise（只用于「别重复踢」）
       discovering: null,
       reported: false,
@@ -350,6 +381,22 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
 
   const slugOf = (w) => w?.slug || w?.repo_url || '';
 
+  /**
+   * 工作区列表 → 每个仓库一个（优先 running 的那个）。
+   * 自动发现与登录下拉都要这一步，之前是两份一模一样的循环。
+   */
+  function groupByRepo(list) {
+    const byRepo = new Map();
+    for (const w of list) {
+      const slug = slugOf(w);
+      if (!slug) continue;
+      const running = w.status === 'running';
+      const cur = byRepo.get(slug);
+      if (!cur || (running && !cur.running)) byRepo.set(slug, { slug, sn: w.sn, running, status: w.status });
+    }
+    return byRepo;
+  }
+
   async function pickWorkspace() {
     // 同一个仓库可能有多个实例，优先 running
     const list = await listWorkspaces();
@@ -434,24 +481,15 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     const hit = chargeCache.get(key);
     if (!fresh && hit && Date.now() - hit.at < ttlMs) return hit.value;
 
-    const get = (path) =>
-      api(`/${org}/-/charge/${path}`, { timeout: timeoutMs })
-        .then((r) => r.json())
-        .catch((e) => ({ error: e?.message || String(e) }));
-
-    const [quota, volume, special] = await Promise.all([
-      get('quota'),
-      get('volume'),
-      get('special-amount'),
-    ]);
-    const errors = [quota, volume, special].filter((x) => x && x.error).map((x) => x.error);
-    const value = errors.length === 3
-      ? { error: errors[0] }
-      : { charge: settleCharge(quota, volume, special), errors };
-
+    const token = cfg.token;
+    if (!token) return { error: '尚未填写 CNB 访问令牌' };
+    const { charge: settled, failures } = await fetchCharge(token, org, timeoutMs);
+    // 三个接口全挂才算「查不到」；部分成功就用拿到的数据（缺的那份字段为 null）。
+    const value = failures.length === 3 ? { error: failures[0] } : { charge: settled };
     chargeCache.set(key, { at: Date.now(), value });
     return value;
   }
+
 
   /**
    * 启动前的额度闸门。
@@ -568,6 +606,19 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     }
   }
 
+  /**
+   * 提交启动，并立刻把状态记成「启动中」。
+   *
+   * 平台要几十秒才把状态翻成 running；刚提交时不改状态的话，下一轮巡检
+   * 仍看到 stopped，会误报「已停止」并重复 POST start。
+   */
+  async function startAndMark(st) {
+    const r = await startWorkspace();
+    if (!r.ok) return r;
+    Object.assign(st, { status: 'starting', recovering: true, lastError: null });
+    return r;
+  }
+
   /** 停掉工作区：工作区一旦 running 就按时间扣核时，不发请求也在扣。 */
   async function stopWorkspace(reason = 'manual') {
     const c = need();
@@ -640,14 +691,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     }
     if (!list.length) return null;
 
-    const byRepo = new Map();
-    for (const w of list) {
-      const slug = slugOf(w);
-      if (!slug) continue;
-      const running = w.status === 'running';
-      const cur = byRepo.get(slug);
-      if (!cur || (running && !cur.running)) byRepo.set(slug, { slug, sn: w.sn, running });
-    }
+    const byRepo = groupByRepo(list);
     // 账号绑定了组织时，只在「这个组织」的工作区里找：否则会拿到别的组织
     // 里某个也跑着 cnb2api 的仓库，地址和额度都会对错人。
     const inOrg = (slug) => !cfg.org || orgOf(slug) === cfg.org;
@@ -834,14 +878,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
           return st;
         }
         st.lastError = `仓库 ${c2.repo} 从未启动过工作区`;
-        if (c2.autoStart && !st.paused) {
-          const r = await startWorkspace();
-          if (r.ok) {
-            st.status = 'starting';
-            st.recovering = true;
-            st.lastError = null;
-          }
-        }
+        if (c2.autoStart && !st.paused) await startAndMark(st);
         return st;
       }
 
@@ -861,16 +898,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
           : `工作区已停止（sn=${ws.sn}）`;
         // paused 时不自动拉起——用户刚为了省核时把工作区停了，
         // 巡检再拉开就等于白停一次。等真的有请求进来再说。
-        if (c2.autoStart && !st.paused) {
-          const r = await startWorkspace();
-          // 平台要几十秒才把状态翻成 running。刚提交就记成「启动中」，
-          // 否则下一轮巡检仍看到 stopped，会误报「已停止」并重复 POST start。
-          if (r.ok) {
-            st.status = 'starting';
-            st.recovering = true;
-            st.lastError = null;
-          }
-        }
+        if (c2.autoStart && !st.paused) await startAndMark(st);
         return st;
       }
 
@@ -954,6 +982,29 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     }
   }
 
+  // 多久没有被宿主触达就认为这个账号已不存在。
+  // 宿主每次请求/读额度都会经过 loader 或 usage，正常账号远用不到这么久。
+  const IDLE_ACCOUNT_MS = 6 * 60 * 60_000;
+
+  /** 停掉这个账号的定时器并把它从表里摘掉，释放句柄与缓存。 */
+  function retireAccount(ctx) {
+    const st = ctx.state;
+    if (st.timer) clearInterval(st.timer);
+    st.timer = null;
+    st.firstTick = null;
+    if (ctxs.get(ctx.key) === ctx) ctxs.delete(ctx.key);
+    dropCachedFor(fingerprint(ctx.cfg.token));
+    // 这里在定时器回调里（作用域外），直接把结论打到宿主日志，
+    // 不经过会读「当前账号」的 say()。
+    try {
+      client?.app?.log?.({
+        body: { service: 'cnb2api', level: 'info', message: `[${ctx.label}] 长时间没有请求，已停止巡检（下次使用时自动恢复）` },
+      });
+    } catch {
+      /* 宿主日志不可用不影响功能 */
+    }
+  }
+
   // 定时器按账号各起一个：巡检周期、工作区、地址都独立。
   //
   // 周期随时按当前 cfg.checkSeconds 重建：该字段是可热改的，留着旧周期
@@ -969,6 +1020,13 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     if (!st.timer) {
       st.timerMs = wantMs;
       st.timer = setInterval(() => {
+        // 账号可能已从 magpie 里删掉，而插件拿不到账号列表。若长时间没有
+        // 任何钩子触达这个 ctx，就停掉定时器并把它淘汰，否则会一直空打
+        // CNB 接口（setInterval 也一直占着句柄）。
+        if (Date.now() - st.lastTouchAt > IDLE_ACCOUNT_MS) {
+          retireAccount(ctx);
+          return;
+        }
         tick(ctx).catch(() => {});
       }, wantMs);
       st.timer?.unref?.();
@@ -1071,6 +1129,17 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       }
       return ctx;
     });
+  }
+
+  /**
+   * 钩子入口的公共前置：取登录信息 → 找到/建立这个账号的 ctx → 记一次触达
+   * → 把凭据读进配置。loader 与 usage 都要走这一步。
+   */
+  function enterAccount(auth) {
+    const ctx = ctxFor(accountKeyOf(auth));
+    ctx.state.lastTouchAt = Date.now();
+    applyAuth(ctx, auth);
+    return ctx;
   }
 
   // -------------------------------------------------------------------------
@@ -1273,23 +1342,17 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       list = rows.filter((w) => orgOf(slugOf(w)) === org);
     }
 
-    const byRepo = new Map();
-    for (const w of list) {
-      const slug = slugOf(w);
-      if (!slug) continue;
-      const running = w.status === 'running';
-      const cur = byRepo.get(slug);
-      if (!cur || (running && !cur.running)) byRepo.set(slug, { slug, sn: w.sn, running });
-    }
+    const byRepo = groupByRepo(list);
 
     // 名字带 cnb2api 只是提示，仍要读日志确认——选错仓库的代价是一次次
     // 拿不到地址。读日志是网络请求，串行会让仓库多的组织卡十几秒，
     // 所以限并发（4 路），并给总数封顶，避免极端账号无限等。
     const entries = [...byRepo.values()].slice(0, 60);
     const out = new Array(entries.length);
-    let next = 0;
+    let cursor = 0;
     const worker = async () => {
-      for (let i = next++; i < entries.length; i = next++) {
+      // 取号与自增在同一个同步片段里完成：两个 worker 不会拿到同一个下标
+      for (let i = cursor++; i < entries.length; i = cursor++) {
         const w = entries[i];
         let verified = false;
         try {
@@ -1373,23 +1436,14 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     const hit = loginQuotaCache.get(key);
     if (hit && Date.now() - hit.at < 60_000) return hit.text;
 
-    const get = (what) => fetch(`${cnbApi()}/${org}/-/charge/${what}`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(6000),
-    }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-
     let text = '';
-    try {
-      const [quota, volume, special] = await Promise.all([get('quota'), get('volume'), get('special-amount')]);
-      const c = settleCharge(quota, volume, special)?.credit;
-      // 已用量取不到时不编一个数字：只剩总额也比「0/1166」诚实。
-      if (c && c.total != null) {
-        text = c.used == null
-          ? `AI credits 总额 ${num1(c.total)} cr`
-          : `AI credits 已用 ${num1(round1(c.used + c.frozen))}/${num1(c.total)} cr`;
-      }
-    } catch {
-      /* 没权限或超时：不显示，不拦流程 */
+    const { charge: settled } = await fetchCharge(token, org, 6000).catch(() => ({ charge: null }));
+    const c = settled?.credit;
+    // 已用量取不到时不编一个数字：只剩总额也比「0/1166」诚实。
+    if (c && c.total != null) {
+      text = c.used == null
+        ? `AI credits 总额 ${num1(c.total)} cr`
+        : `AI credits 已用 ${num1(round1(c.used + c.frozen))}/${num1(c.total)} cr`;
     }
     loginQuotaCache.set(key, { at: Date.now(), text });
     return text;
@@ -1569,6 +1623,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
     const multi = all.length > 1;
     const blocks = await Promise.all(
       all.map(async (ctx) => {
+        ctx.state.lastTouchAt = Date.now(); // 工具调用也算宿主触达
         const lines = await within(ctx, async () => {
           // 巡检定时器可能还没启动过，保证至少识别一次
           if (!ctx.state.uri && !ctx.state.fatal) await refresh('tool').catch(() => {});
@@ -1685,9 +1740,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       ],
 
       async loader(getAuth) {
-        const auth = await getAuth?.();
-        const ctx = ctxFor(accountKeyOf(auth));
-        applyAuth(ctx, auth);
+        const ctx = enterAccount(await getAuth?.());
 
         return within(ctx, async () => {
           const st = ctx.state;
@@ -1708,24 +1761,15 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
            * 自己拼 headers 时可能漏掉。上游只认 PROXY_KEY，所以这里兜底补一次：
            * 缺 Authorization 就补上，避免请求到了 cnb2api 才被 401 拒掉。
            */
-          const withUpstreamKey = (init) => {
-            const key = c2.proxyKey;
-            if (!key) return init;
-            const headers = new Headers(init?.headers || {});
-            if (!headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
-            return { ...(init || {}), headers };
-          };
-
           const doFetch = async (input, rawInit) => {
-            const init = withUpstreamKey(rawInit);
-            // magpie 可能把 apiKey 单独传，也可能已经塞进 init.headers。
-            // 代理不能只读一个位置：两者都按「首个头优先」合并成 Headers。
-            const reqInit = (() => {
-              const headers = new Headers(init?.headers || {});
-              const key = c2.proxyKey;
-              if (key && !headers.has('authorization')) headers.set('Authorization', `Bearer ${key}`);
-              return { ...(init || {}), headers };
-            })();
+            // 上游只认 PROXY_KEY。magpie 可能把它单独作为 apiKey 传下来，
+            // 也可能已经塞进 init.headers；两者都归一成 Headers，前者只在
+            // 缺失时补，避免覆盖调用方显式给的头。
+            const headers = new Headers(rawInit?.headers || {});
+            if (c2.proxyKey && !headers.has('authorization')) {
+              headers.set('Authorization', `Bearer ${c2.proxyKey}`);
+            }
+            const reqInit = { ...(rawInit || {}), headers };
             st.lastUsedAt = Date.now();
             // 用户为了省核时把工作区停了，现在又来请求了 —— 该拉起来了
             if (st.paused) {
@@ -1770,27 +1814,32 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
                   'cnb2api 拒绝了密钥：检查插件选项里的 proxyKey 是否等于 .cnb.yml 的 PROXY_KEY',
                 );
               }
-              // 402 = 组织额度用尽：不改写内容，只补一句承诺
+              // 402 = 组织额度用尽：补一句「补足后会自动再试」，让 agent
+              // 不至于反复重试（这两个都是错误响应，读正文不会破坏 SSE 流）
               if (res.status === 402) {
                 return annotate(res, '额度用尽期间不会自动拉起工作区 · 补足后会自动再试');
               }
               return res;
             } catch (e) {
               warn(ctx.label, `请求失败，先刷新地址：${e.message}`);
+              const gen = st.generation; // 本次恢复属于哪一代凭据
               // 并发请求共用一次恢复动作：否则 5 个请求会各自 refresh 并各自
               // 等 120 秒，把 CNB 接口打成筛子。
               if (!st.recoveringPromise) {
-                st.recoveringPromise = refresh('request-failed')
-                  .catch(() => {})
-                  .then(() => {
-                    if (!st.uri || st.recovering) return waitForReady(RECOVER_BUDGET_MS, ctx);
-                    return true;
-                  })
-                  .finally(() => {
-                    st.recoveringPromise = null;
-                  });
+                const shared = (async () => {
+                  await refresh('request-failed').catch(() => {});
+                  if (!st.uri || st.recovering) await waitForReady(RECOVER_BUDGET_MS, ctx);
+                })();
+                const tracked = shared.finally(() => {
+                  // 只清自己那份：换凭据时可能已经换了新的恢复动作
+                  if (st.recoveringPromise === tracked) st.recoveringPromise = null;
+                });
+                st.recoveringPromise = tracked;
               }
               await st.recoveringPromise;
+              if (gen !== st.generation) {
+                return oaiError(503, `cnb2api 凭据已变更（${e.message}）`, '重新发起请求即可');
+              }
               const again = target();
               if (!again) return oaiError(503, `cnb2api 请求失败：${e.message}`, st.lastError || '');
               if (again !== first) say(ctx.label, `改用新地址重试：${maskHost(hostOf(st.uri))}`);
@@ -1819,9 +1868,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
       // 文档要求「没给 used 就不要传，不要用 0 表示不知道」，所以拿不到数字
       // 就只报 error 或纯文字窗口。
       async usage(getAuth) {
-        const auth = await getAuth?.();
-        const ctx = ctxFor(accountKeyOf(auth));
-        applyAuth(ctx, auth);
+        const ctx = enterAccount(await getAuth?.());
 
         return within(ctx, async () => {
           const st = ctx.state;
@@ -1937,7 +1984,7 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
             // 显式调用：额度现查一次（刚充完额度不该被一分钟前的旧结论挡住）
             const gate = await quotaGate({ fresh: true });
             if (!gate.ok) return [`没有拉起：${gate.why}。补足额度后再试，或直接发请求让巡检自动拉起。`];
-            const r = await startWorkspace();
+            const r = await startAndMark(state);
             if (!r.ok) return [`没能拉起工作区：${r.pending ? '启动正在提交中' : state.lastError || r.why || '启动请求失败'}`];
             const ok = await waitForReady(READY_BUDGET_MS, ctx);
             return [
