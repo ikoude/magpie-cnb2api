@@ -912,10 +912,35 @@ test('模型清单来自配置，带工具调用与上下文', async () => {
   assert.deepEqual(Object.keys(p.models), ['deepseek-v4.1-flash', 'another-model']);
   assert.equal(p.models['deepseek-v4.1-flash'].tool_call, true);
   assert.equal(p.models['deepseek-v4.1-flash'].limit.context, 128000);
+  // 模型能力默认开（同 DSH 插件 0.9.21）：支持图片 + 思考强度
+  assert.deepEqual(p.models['deepseek-v4.1-flash'].modalities.input, ['text', 'image']);
+  assert.equal(p.models['deepseek-v4.1-flash'].reasoning, true);
 
   const listed = await plugin.provider.models(p);
   assert.deepEqual(Object.keys(listed), ['deepseek-v4.1-flash', 'another-model']);
   assert.equal(listed['deepseek-v4.1-flash'].id, 'deepseek-v4.1-flash');
+});
+
+test('模型能力开关可关，且与 magpie 的 capabilities 口径一致', async () => {
+  const plugin = await Cnb2ApiPlugin({
+    client: host(),
+    options: { modelVision: false, modelReasoning: false },
+  });
+  const cfg = { provider: {} };
+  await plugin.config(cfg);
+  const m = cfg.provider.cnb2api.models['deepseek-v4.1-flash'];
+  assert.equal(m.modalities, undefined, '关掉后不声明图片能力');
+  assert.equal(m.reasoning, false);
+
+  // 宿主把 config 转成 info（capabilities）后交给 models 钩子：
+  // 钩子必须原样继承，不能把能力抹掉。
+  const given = { models: { 'deepseek-v4.1-flash': {
+    id: 'deepseek-v4.1-flash',
+    capabilities: { reasoning: true, input: { text: true, image: true }, toolcall: true },
+  } } };
+  const listed = await plugin.provider.models(given);
+  assert.equal(listed['deepseek-v4.1-flash'].capabilities.reasoning, true);
+  assert.equal(listed['deepseek-v4.1-flash'].capabilities.input.image, true);
 });
 
 test('config 不覆盖用户在 plugins.json 里写的供应商', async () => {

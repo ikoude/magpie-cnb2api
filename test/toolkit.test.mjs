@@ -312,6 +312,15 @@ test('保底线夹在 0–100', () => {
   assert.equal(normalizeOptions({}).creditFloorPercent, 1);
 });
 
+test('模型能力开关默认开，可显式关掉', () => {
+  const o = normalizeOptions({});
+  assert.equal(o.modelVision, true);
+  assert.equal(o.modelReasoning, true);
+  assert.equal(normalizeOptions({ modelVision: false }).modelVision, false);
+  assert.equal(normalizeOptions({ modelReasoning: 'false' }).modelReasoning, false);
+  assert.equal(normalizeOptions({ modelVision: 0 }).modelVision, true, '0 不当作 false');
+});
+
 test('autoStart 接受字符串 false', () => {
   assert.equal(normalizeOptions({ autoStart: 'false' }).autoStart, false);
   assert.equal(normalizeOptions({}).autoStart, true);

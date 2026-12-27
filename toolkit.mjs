@@ -445,6 +445,10 @@ const DEFAULTS = {
   port: 9001,
   idleStopMinutes: 0,
   creditFloorPercent: 1,
+  // 模型卡的能力默认开：与 DSH 插件 0.9.21 一致。声明「支持图片」让 agent
+  // 敢把图片发过来；声明「思考强度」让推理级别可选。上游不支持时可关掉。
+  modelVision: true,
+  modelReasoning: true,
 };
 
 /** 把一堆字符串/数字/布尔的混填收敛成一组确定的选项。 */
@@ -453,6 +457,9 @@ export function normalizeOptions(given = {}) {
   o.checkSeconds = Math.max(30, Number(o.checkSeconds) || DEFAULTS.checkSeconds);
   o.port = Number(o.port) || DEFAULTS.port;
   o.autoStart = o.autoStart !== false && o.autoStart !== 'false';
+  // 与 autoStart 同口径：只有显式 false / 'false' 才关，不能把 '0' 之类误判
+  o.modelVision = o.modelVision !== false && o.modelVision !== 'false';
+  o.modelReasoning = o.modelReasoning !== false && o.modelReasoning !== 'false';
   const idle = Number(o.idleStopMinutes) || 0;
   // 0 或负数 = 不自动停；更短的空闲阈值比一个计费周期还短，没有意义
   o.idleStopMinutes = idle > 0 ? Math.max(5, Math.round(idle)) : 0;

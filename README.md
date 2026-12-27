@@ -255,6 +255,12 @@ CNB2API · starting
 | `idleStopMinutes` | `0` | 空闲多少分钟自动停止；`0` = 不开 |
 | `port` | `9001` | 工作区里 cnb2api 的端口 |
 | `creditFloorPercent` | `1` | 可用额度低于这个百分比就不启动；`0` = 关闭 |
+| `modelVision` | `true` | 模型卡默认声明「支持图片」；上游不支持图片时设为 `false` |
+| `modelReasoning` | `true` | 模型卡默认声明「思考强度」可选；上游不支持时设为 `false` |
+
+模型能力对应 magpie 的 `capabilities.input.image` 与 `capabilities.reasoning`：
+默认开启，与 `dsh-cnb2api` 0.9.21 一致。如果你的 cnb2api 上游
+模型不接受图片或不认 `reasoning_effort`，把对应开关关掉（改完需重启 magpie）。
 
 `repo` 接受多种写法：
 

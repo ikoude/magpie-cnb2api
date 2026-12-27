@@ -66,7 +66,7 @@ const scopeHint = () =>
 // 纯函数：喂给 magpie 的模型清单
 // ---------------------------------------------------------------------------
 
-function modelTable(ids) {
+function modelTable(ids, { vision = true, reasoning = true } = {}) {
   return Object.fromEntries(
     ids.map((id) => [
       id,
@@ -76,7 +76,11 @@ function modelTable(ids) {
         tool_call: true,
         // 不申报上下文，agent 可能按极小值截断历史
         limit: { context: 128000, output: 64000 },
-        reasoning: false,
+        // magpie 的 config provider 用 modalities.input 推导 capabilities.input，
+        // 用 reasoning 推导 capabilities.reasoning —— 对应模型卡里的
+        // 「支持图片」与「思考强度」（同 DSH 插件 0.9.21 的 modelVision/modelReasoning）。
+        ...(vision ? { modalities: { input: ['text', 'image'], output: ['text'] } } : {}),
+        reasoning,
       },
     ]),
   );
@@ -1650,7 +1654,10 @@ export const Cnb2ApiPlugin = async ({ client, options: pluginOptions }) => {
         name: 'CNB2API',
         npm: '@ai-sdk/openai-compatible',
         api: 'https://placeholder-9001.cnb.run/v1',
-        models: modelTable(modelIds(config.models)),
+        models: modelTable(modelIds(config.models), {
+          vision: config.modelVision,
+          reasoning: config.modelReasoning,
+        }),
       };
     },
 

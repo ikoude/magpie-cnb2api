@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.5
+
+同步 `dsh-cnb2api` 0.9.20–0.9.24 中可复用的部分（其余为 dsh-Go 原生控制台、
+模型管理、Anthropic Messages 兼容、备份导入导出等 DSH 特有功能）。
+
+### 新增
+
+- **模型能力默认开启**（对应 0.9.21）：`config` 钩子写入的模型现在声明
+  `modalities.input: ['text','image']` 与 `reasoning: true`，对应 magpie 模型卡的
+  「支持图片」与「思考强度」。新增 `modelVision` / `modelReasoning` 两个选项
+  （默认 `true`），上游不支持时可关掉。
+- `provider.models` 钩子继承宿主给出的 `capabilities`，不会抹掉能力字段。
+
+### 修复
+
+- npm 包元数据补 `readmeFilename`（对应 0.9.24），修复 npm 包页面不显示 README。
+
+### 测试
+
+- 76 项（新增模型能力默认值、可关闭、能力继承 3 项）。
+
 ## 0.2.4
 
 第二轮深审：并发竞态、资源泄漏与协议细节。
