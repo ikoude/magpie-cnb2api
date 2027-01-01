@@ -1,6 +1,8 @@
-# magpie-cnb2api
+<img width="239" height="32" alt="image" src="https://github.com/user-attachments/assets/82387887-cb34-4a92-a4ff-d85b1e22eb06" /># magpie-cnb2api
 
 > 说明：由于本人账号的组织、仓库被封禁；无法删除组织和注销账号，弃坑，不再更新当前项目；2027年1月1日
+
+> 补充：去特么的txCNB 
 
 在 magpie 里使用你自己 CNB 工作区中的 **cnb2api** 网关。
 
